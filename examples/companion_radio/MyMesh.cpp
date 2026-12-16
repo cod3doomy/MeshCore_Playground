@@ -1,4 +1,7 @@
 #include "MyMesh.h"
+#ifdef HERMIT_ENABLE
+#include "hermit_layer.h"  // Hermit secure overlay (cod3doomy/hermit) - T-Deck envs only
+#endif
 
 #include <Arduino.h> // needed for PlatformIO
 #ifdef ENABLE_WIFI_INTERFACE
@@ -514,6 +517,19 @@ void MyMesh::sendFloodScoped(const mesh::GroupChannel& channel, mesh::Packet* pk
 void MyMesh::onMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp,
                            const char *text) {
   markConnectionActive(from); // in case this is from a server, and we have a connection
+
+#ifdef HERMIT_ENABLE
+  // Hermit intercept: paired contact + HERMIT1 prefix -> decode/reassemble; raw
+  // wire strings never reach the UI. Complete plaintext re-enters stock flow.
+  int hidx = hermit_find(from);
+  if (hidx >= 0 && strncmp(text, "HERMIT1", 7) == 0) {
+    static char plain[HERMIT_RX_TEXT_MAX];
+    if (hermit_decrypt(hidx, text, plain, sizeof plain) == 1) {
+      queueMessage(from, TXT_TYPE_PLAIN, pkt, sender_timestamp, NULL, 0, plain);
+    }
+    return;
+  }
+#endif
   queueMessage(from, TXT_TYPE_PLAIN, pkt, sender_timestamp, NULL, 0, text);
 }
 
@@ -965,6 +981,10 @@ void MyMesh::begin() {
 
   // load persisted prefs
   _store->loadPrefs(_prefs);
+
+#ifdef HERMIT_ENABLE
+  hermit_begin(_store, getRNG());  // Hermit key store: loads, or mints on first boot
+#endif
   sensors.node_lat = _prefs.node_lat;
   sensors.node_lon = _prefs.node_lon;
 
@@ -1140,7 +1160,15 @@ void MyMesh::handleCmdFrame(size_t len) {
         result = sendCommandData(*recipient, msg_timestamp, attempt, txt_type, text, est_timeout);
         expected_ack = 0; // no Ack expected
       } else {
-        result = sendMessage(*recipient, msg_timestamp, attempt, text, expected_ack, est_timeout);
+#ifdef HERMIT_ENABLE
+        int hidx = hermit_find(*recipient);
+        if (hidx >= 0) {
+          result = hermitSend(hidx, *recipient, msg_timestamp, attempt, text, expected_ack, est_timeout);
+        } else
+#endif
+        {
+          result = sendMessage(*recipient, msg_timestamp, attempt, text, expected_ack, est_timeout);
+        }
       }
       // TODO: add expected ACK to table
       if (result == MSG_SEND_FAILED) {
@@ -2093,6 +2121,57 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     return true;
   }
 
+#ifdef HERMIT_ENABLE
+  if (strcmp(command, "hermit pubkey") == 0) {
+    hermit_get_pubkey_hex(reply);
+    return true;
+  }
+  if (strncmp(command, "hermit pair ", 12) == 0) {
+    // hermit pair <contact-name-prefix> <64-hex peer hermit pub>
+    const char* args = command + 12;
+    const char* sp = strrchr(args, ' ');
+    if (!sp || strlen(sp + 1) != 64) { strcpy(reply, "usage: hermit pair <name> <64-hex-pub>"); return true; }
+    uint8_t pub[32];
+    if (!hermit_hex_to_pub(sp + 1, pub)) { strcpy(reply, "hermit: bad hex"); return true; }
+    char name[32];
+    size_t nl = (size_t)(sp - args); if (nl >= sizeof name) nl = sizeof name - 1;
+    memcpy(name, args, nl); name[nl] = 0;
+    ContactInfo c;
+    for (uint32_t i = 0; getContactByIdx(i, c); i++) {
+      if (c.isEmptySlot()) continue;
+      if (strncmp(c.name, name, nl) == 0 && nl <= strlen(c.name)) {
+        if (hermit_pair(c, pub) >= 0) { hermit_save(); strcpy(reply, "hermit: paired"); }
+        else strcpy(reply, "hermit: table full");
+        return true;
+      }
+    }
+    strcpy(reply, "hermit: no such contact");
+    return true;
+  }
+  if (strncmp(command, "hermit unpair ", 14) == 0) {
+    const char* name = command + 14;
+    size_t nl = strlen(name);
+    ContactInfo c;
+    for (uint32_t i = 0; getContactByIdx(i, c); i++) {
+      if (!c.isEmptySlot() && strncmp(c.name, name, nl) == 0 && nl <= strlen(c.name)) {
+        bool ok = hermit_unpair(c) == 0 && hermit_save();
+        strcpy(reply, ok ? "hermit: unpaired" : "hermit: save failed");
+        return true;
+      }
+    }
+    strcpy(reply, "hermit: no such contact");
+    return true;
+  }
+  if (strcmp(command, "hermit list") == 0) {
+    hermit_list(reply, 150);
+    return true;
+  }
+  if (strcmp(command, "hermit save") == 0) {
+    strcpy(reply, hermit_save() ? "hermit: saved" : "hermit: save failed");
+    return true;
+  }
+#endif
+
   if (strcmp(command, "reboot") == 0) {
     board.reboot(); // doesn't return
     return true;
@@ -2610,9 +2689,42 @@ void MyMesh::loop() {
     saveContacts();
     dirty_contacts_expiry = 0;
   }
+
+#ifdef HERMIT_ENABLE
+  hermitPump();  // release due paced Hermit sibling frames
+#endif
 }
 
 // To check if there is pending work
 bool MyMesh::hasPendingWork() const {
   return _mgr->getOutboundTotal() > 0 || dirty_contacts_expiry != 0;
 }
+
+#ifdef HERMIT_ENABLE
+/* ------------------------------------------------------------------ */
+/* Hermit integration glue (hermit_layer.*). Every Hermit wire string is just
+ * a stock MC text message to the engine — BaseChatMesh stays untouched. */
+
+int MyMesh::hermitSend(int hidx, const ContactInfo& recipient, uint32_t timestamp, uint8_t attempt,
+                       const char* text, uint32_t& expected_ack, uint32_t& est_timeout) {
+  static char wires[HERMIT_MAX_FRAG][HERMIT_WIRE_LEN];
+  int n = hermit_encrypt(hidx, text, &wires[0][0], HERMIT_MAX_FRAG);
+  if (n <= 0) return MSG_SEND_FAILED;
+  for (int i = 1; i < n; i++) {
+    hermit_queue_frame(recipient, wires[i], millis() + (uint32_t)i * 2000UL);  // airtime discipline
+  }
+  // ACK semantics (v1): the FIRST frame's expected_ack represents the message;
+  // siblings carry their own Hermit counter, so loss shows up at decode time.
+  return BaseChatMesh::sendMessage(recipient, timestamp, attempt, wires[0], expected_ack, est_timeout);
+}
+
+void MyMesh::hermitPump() {
+  uint8_t pub[32];
+  char wire[HERMIT_WIRE_LEN];
+  if (!hermit_next_due(millis(), pub, wire)) return;
+  ContactInfo* recipient = lookupContactByPubKey(pub, 6);
+  if (!recipient) return;  // contact vanished; drop the frame
+  uint32_t ack, timeout;
+  BaseChatMesh::sendMessage(*recipient, getRTCClock()->getCurrentTimeUnique(), 0, wire, ack, timeout);
+}
+#endif  // HERMIT_ENABLE

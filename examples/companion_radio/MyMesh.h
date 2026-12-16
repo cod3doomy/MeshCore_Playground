@@ -215,6 +215,13 @@ private:
   void saveChannels() { _store->saveChannels(this); }
   void saveContacts();
 
+#ifdef HERMIT_ENABLE
+  // hermit integration (hermit_layer.*) — cod3doomy/hermit doc/phase1-client-integration.md
+  int  hermitSend(int hidx, const ContactInfo& recipient, uint32_t timestamp, uint8_t attempt,
+                  const char* text, uint32_t& expected_ack, uint32_t& est_timeout);
+  void hermitPump();
+#endif
+
   DataStore* _store;
   NodePrefs _prefs;
   uint32_t pending_login;
