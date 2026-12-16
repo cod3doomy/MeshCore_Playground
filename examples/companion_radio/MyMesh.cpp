@@ -1,5 +1,7 @@
 #include "MyMesh.h"
-#include "hermit_layer.h"  // Hermit secure overlay (cod3doomy/hermit)
+#ifdef HERMIT_ENABLE
+#include "hermit_layer.h"  // Hermit secure overlay (cod3doomy/hermit) - T-Deck envs only
+#endif
 
 #include <Arduino.h> // needed for PlatformIO
 #ifdef ENABLE_WIFI_INTERFACE
@@ -516,6 +518,7 @@ void MyMesh::onMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t 
                            const char *text) {
   markConnectionActive(from); // in case this is from a server, and we have a connection
 
+#ifdef HERMIT_ENABLE
   // Hermit intercept: paired contact + HERMIT1 prefix -> decode/reassemble; raw
   // wire strings never reach the UI. Complete plaintext re-enters stock flow.
   int hidx = hermit_find(from);
@@ -526,6 +529,7 @@ void MyMesh::onMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t 
     }
     return;
   }
+#endif
   queueMessage(from, TXT_TYPE_PLAIN, pkt, sender_timestamp, NULL, 0, text);
 }
 
@@ -978,7 +982,9 @@ void MyMesh::begin() {
   // load persisted prefs
   _store->loadPrefs(_prefs);
 
+#ifdef HERMIT_ENABLE
   hermit_begin(_store, getRNG());  // Hermit key store: loads, or mints on first boot
+#endif
   sensors.node_lat = _prefs.node_lat;
   sensors.node_lon = _prefs.node_lon;
 
@@ -1154,10 +1160,13 @@ void MyMesh::handleCmdFrame(size_t len) {
         result = sendCommandData(*recipient, msg_timestamp, attempt, txt_type, text, est_timeout);
         expected_ack = 0; // no Ack expected
       } else {
+#ifdef HERMIT_ENABLE
         int hidx = hermit_find(*recipient);
         if (hidx >= 0) {
           result = hermitSend(hidx, *recipient, msg_timestamp, attempt, text, expected_ack, est_timeout);
-        } else {
+        } else
+#endif
+        {
           result = sendMessage(*recipient, msg_timestamp, attempt, text, expected_ack, est_timeout);
         }
       }
@@ -2112,6 +2121,7 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     return true;
   }
 
+#ifdef HERMIT_ENABLE
   if (strcmp(command, "hermit pubkey") == 0) {
     hermit_get_pubkey_hex(reply);
     return true;
@@ -2160,6 +2170,7 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     strcpy(reply, hermit_save() ? "hermit: saved" : "hermit: save failed");
     return true;
   }
+#endif
 
   if (strcmp(command, "reboot") == 0) {
     board.reboot(); // doesn't return
@@ -2679,7 +2690,9 @@ void MyMesh::loop() {
     dirty_contacts_expiry = 0;
   }
 
+#ifdef HERMIT_ENABLE
   hermitPump();  // release due paced Hermit sibling frames
+#endif
 }
 
 // To check if there is pending work
@@ -2687,6 +2700,7 @@ bool MyMesh::hasPendingWork() const {
   return _mgr->getOutboundTotal() > 0 || dirty_contacts_expiry != 0;
 }
 
+#ifdef HERMIT_ENABLE
 /* ------------------------------------------------------------------ */
 /* Hermit integration glue (hermit_layer.*). Every Hermit wire string is just
  * a stock MC text message to the engine — BaseChatMesh stays untouched. */
@@ -2713,3 +2727,4 @@ void MyMesh::hermitPump() {
   uint32_t ack, timeout;
   BaseChatMesh::sendMessage(*recipient, getRTCClock()->getCurrentTimeUnique(), 0, wire, ack, timeout);
 }
+#endif  // HERMIT_ENABLE
