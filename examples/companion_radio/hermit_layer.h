@@ -1,5 +1,9 @@
 #pragma once
 
+/* Compiled only in envs with -D HERMIT_ENABLE (T-Deck companion envs).
+ * Every other companion_radio variant builds byte-identical stock code. */
+#ifdef HERMIT_ENABLE
+
 /* Hermit secure-overlay integration for companion_radio (hermit repo:
  * doc/phase1-client-integration.md, D011). Thin layer between the phone's
  * chat text and the MeshCore packetizer:
@@ -71,3 +75,5 @@ void hermit_queue_frame(const ContactInfo& contact, const char* wire, uint32_t d
 /* If a queued frame is due, copy its contact pub key + wire string out and
  * return 1 (caller sends it); else 0. Call from MyMesh::loop(). */
 int  hermit_next_due(uint32_t now_ms, uint8_t contact_pub_out[32], char* wire_out);
+
+#endif  // HERMIT_ENABLE
