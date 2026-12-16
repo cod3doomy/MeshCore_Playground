@@ -1,3 +1,7 @@
+/* Compiled only in envs with -D HERMIT_ENABLE (T-Deck companion envs).
+ * In every other variant this is an empty translation unit. */
+#ifdef HERMIT_ENABLE
+
 #include "hermit_layer.h"
 
 #include <Arduino.h>
@@ -254,3 +258,5 @@ int hermit_next_due(uint32_t now_ms, uint8_t contact_pub_out[32], char* wire_out
     }
     return 0;
 }
+
+#endif  // HERMIT_ENABLE
