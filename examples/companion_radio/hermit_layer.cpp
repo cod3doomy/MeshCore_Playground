@@ -34,7 +34,6 @@ typedef struct {
 } hermit_pending;
 
 #define HERMIT_PENDING_MAX 12
-#define HERMIT_BLOB_KEY "hermit1"
 #define HERMIT_BLOB_MAGIC 0x48534B31 /* "H1KS" little-endian */
 
 static DataStore* g_store;
@@ -111,22 +110,25 @@ bool hermit_begin(DataStore* store, mesh::RNG* rng)
     memset(g_entries, 0, sizeof g_entries);
     memset(g_pending, 0, sizeof g_pending);
 
-    struct {
-        uint32_t magic;
-        uint8_t own_priv[32], own_pub[32];
-        uint8_t count;
-        struct { uint8_t used, contact_pub[32], peer_pub[32]; } e[HERMIT_MAX_CONTACTS];
-    } blob;
-    int n = store->getBlobByKey((const uint8_t*)HERMIT_BLOB_KEY,
-                                (int)strlen(HERMIT_BLOB_KEY), (uint8_t*)&blob);
-    if (n == (int)sizeof blob && blob.magic == HERMIT_BLOB_MAGIC) {
-        memcpy(g_own_priv, blob.own_priv, 32);
-        memcpy(g_own_pub, blob.own_pub, 32);
+    /* DataStore blob constraints: values <= 255 bytes (uint8_t length) and keys
+     * compared by 8-byte prefix only. So identity and each registry slot get
+     * their own small blob with a 3-byte key ("hid", "hs0".."hs7"). */
+    store->deleteBlobByKey((const uint8_t*)"hermit1", 7); /* legacy single-blob garbage, if any */
+
+    struct { uint32_t magic; uint8_t priv[32], pub[32]; } idb;
+    int n = store->getBlobByKey((const uint8_t*)"hid", 3, (uint8_t*)&idb);
+    if (n == (int)sizeof idb && idb.magic == HERMIT_BLOB_MAGIC) {
+        memcpy(g_own_priv, idb.priv, 32);
+        memcpy(g_own_pub, idb.pub, 32);
+        struct { uint8_t magic, contact_pub[32], peer_pub[32]; } sb;
         for (int i = 0; i < HERMIT_MAX_CONTACTS; i++) {
-            if (blob.e[i].used) {
+            char k[6];
+            snprintf(k, sizeof k, "hs%d", i);
+            int m = store->getBlobByKey((const uint8_t*)k, 3, (uint8_t*)&sb);
+            if (m == (int)sizeof sb && sb.magic == 0x48) {
                 g_entries[i].used = 1;
-                memcpy(g_entries[i].contact_pub, blob.e[i].contact_pub, 32);
-                memcpy(g_entries[i].peer_hermit_pub, blob.e[i].peer_pub, 32);
+                memcpy(g_entries[i].contact_pub, sb.contact_pub, 32);
+                memcpy(g_entries[i].peer_hermit_pub, sb.peer_pub, 32);
                 entry_init_session(&g_entries[i]); /* re-derived; re-pair after peer reboot (v1) */
             }
         }
@@ -140,24 +142,26 @@ bool hermit_begin(DataStore* store, mesh::RNG* rng)
 
 bool hermit_save()
 {
-    struct {
-        uint32_t magic;
-        uint8_t own_priv[32], own_pub[32];
-        uint8_t count;
-        struct { uint8_t used, contact_pub[32], peer_pub[32]; } e[HERMIT_MAX_CONTACTS];
-    } blob;
-    blob.magic = HERMIT_BLOB_MAGIC;
-    memcpy(blob.own_priv, g_own_priv, 32);
-    memcpy(blob.own_pub, g_own_pub, 32);
-    blob.count = HERMIT_MAX_CONTACTS;
+    struct { uint32_t magic; uint8_t priv[32], pub[32]; } idb;
+    idb.magic = HERMIT_BLOB_MAGIC;
+    memcpy(idb.priv, g_own_priv, 32);
+    memcpy(idb.pub, g_own_pub, 32);
+    if (!g_store->putBlobByKey((const uint8_t*)"hid", 3, (const uint8_t*)&idb, (uint8_t)sizeof idb))
+        return false;
+    struct { uint8_t magic, contact_pub[32], peer_pub[32]; } sb;
     for (int i = 0; i < HERMIT_MAX_CONTACTS; i++) {
-        blob.e[i].used = g_entries[i].used;
-        memcpy(blob.e[i].contact_pub, g_entries[i].contact_pub, 32);
-        memcpy(blob.e[i].peer_pub, g_entries[i].peer_hermit_pub, 32);
+        char k[6];
+        snprintf(k, sizeof k, "hs%d", i);
+        memset(&sb, 0, sizeof sb);
+        if (g_entries[i].used) {
+            sb.magic = 0x48;
+            memcpy(sb.contact_pub, g_entries[i].contact_pub, 32);
+            memcpy(sb.peer_pub, g_entries[i].peer_hermit_pub, 32);
+        }
+        if (!g_store->putBlobByKey((const uint8_t*)k, 3, (const uint8_t*)&sb, (uint8_t)sizeof sb))
+            return false;
     }
-    return g_store->putBlobByKey((const uint8_t*)HERMIT_BLOB_KEY,
-                                 (int)strlen(HERMIT_BLOB_KEY),
-                                 (const uint8_t*)&blob, (int)sizeof blob);
+    return true;
 }
 
 void hermit_get_pubkey_hex(char* out) { to_hex_lower(g_own_pub, 32, out); }

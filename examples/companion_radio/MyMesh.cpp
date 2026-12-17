@@ -519,13 +519,20 @@ void MyMesh::onMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t 
   markConnectionActive(from); // in case this is from a server, and we have a connection
 
 #ifdef HERMIT_ENABLE
-  // Hermit intercept: paired contact + HERMIT1 prefix -> decode/reassemble; raw
-  // wire strings never reach the UI. Complete plaintext re-enters stock flow.
-  int hidx = hermit_find(from);
-  if (hidx >= 0 && strncmp(text, "HERMIT1", 7) == 0) {
-    static char plain[HERMIT_RX_TEXT_MAX];
-    if (hermit_decrypt(hidx, text, plain, sizeof plain) == 1) {
-      queueMessage(from, TXT_TYPE_PLAIN, pkt, sender_timestamp, NULL, 0, plain);
+  // Hermit intercept: ANY HERMIT1-prefixed frame is consumed (sealed traffic is
+  // never shown raw). Paired sender -> decode/reassemble; decode failures drop
+  // silently (tamper/replay). Unpaired sender -> lock notice instead of the
+  // base64 wall. Complete plaintext re-enters stock flow.
+  if (strncmp(text, "HERMIT1", 7) == 0) {
+    int hidx = hermit_find(from);
+    if (hidx >= 0) {
+      static char plain[HERMIT_RX_TEXT_MAX];
+      if (hermit_decrypt(hidx, text, plain, sizeof plain) == 1) {
+        queueMessage(from, TXT_TYPE_PLAIN, pkt, sender_timestamp, NULL, 0, plain);
+      }
+    } else {
+      queueMessage(from, TXT_TYPE_PLAIN, pkt, sender_timestamp, NULL, 0,
+                   "\xF0\x9F\x94\x92 (sealed message \xe2\x80\x94 sender not paired)");
     }
     return;
   }
